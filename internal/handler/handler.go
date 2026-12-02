@@ -3,19 +3,23 @@ package handler
 import (
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
-	"strings"
+	"strconv"
 
 	"wallet-api/internal/domain"
 	"wallet-api/internal/service"
 )
 
+const maxBodyBytes = 1 << 20
+
 type WalletHandler struct {
 	service *service.WalletService
+	log     *slog.Logger
 }
 
-func NewWalletHandler(s *service.WalletService) *WalletHandler {
-	return &WalletHandler{service: s}
+func NewWalletHandler(s *service.WalletService, log *slog.Logger) *WalletHandler {
+	return &WalletHandler{service: s, log: log}
 }
 
 func (h *WalletHandler) RegisterRoutes(mux *http.ServeMux) {
@@ -30,28 +34,22 @@ func (h *WalletHandler) RegisterRoutes(mux *http.ServeMux) {
 
 func (h *WalletHandler) createWallet(w http.ResponseWriter, r *http.Request) {
 	var req createWalletRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
-		return
-	}
-	if strings.TrimSpace(req.Owner) == "" {
-		writeError(w, http.StatusBadRequest, "owner is required")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 
-	wallet, err := h.service.CreateWallet(req.Owner)
+	wallet, err := h.service.CreateWallet(r.Context(), req.Owner)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		h.handleServiceError(w, r, err)
 		return
 	}
-
 	writeJSON(w, http.StatusCreated, toWalletResponse(wallet))
 }
 
 func (h *WalletHandler) listWallets(w http.ResponseWriter, r *http.Request) {
-	wallets, err := h.service.ListWallets()
+	wallets, err := h.service.ListWallets(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
+		h.handleServiceError(w, r, err)
 		return
 	}
 
@@ -63,42 +61,37 @@ func (h *WalletHandler) listWallets(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *WalletHandler) getWallet(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	wallet, err := h.service.GetWallet(id)
+	wallet, err := h.service.GetWallet(r.Context(), r.PathValue("id"))
 	if err != nil {
-		handleServiceError(w, err)
+		h.handleServiceError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, toWalletResponse(wallet))
 }
 
 func (h *WalletHandler) deposit(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
 	var req amountRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 
-	wallet, err := h.service.Deposit(id, req.Amount)
+	wallet, err := h.service.Deposit(r.Context(), r.PathValue("id"), req.Amount)
 	if err != nil {
-		handleServiceError(w, err)
+		h.handleServiceError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, toWalletResponse(wallet))
 }
 
 func (h *WalletHandler) withdraw(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
 	var req amountRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 
-	wallet, err := h.service.Withdraw(id, req.Amount)
+	wallet, err := h.service.Withdraw(r.Context(), r.PathValue("id"), req.Amount)
 	if err != nil {
-		handleServiceError(w, err)
+		h.handleServiceError(w, r, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, toWalletResponse(wallet))
@@ -106,28 +99,30 @@ func (h *WalletHandler) withdraw(w http.ResponseWriter, r *http.Request) {
 
 func (h *WalletHandler) transfer(w http.ResponseWriter, r *http.Request) {
 	var req transferRequest
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid request body")
+	if !decodeJSON(w, r, &req) {
 		return
 	}
 
-	from, to, err := h.service.Transfer(req.FromWalletID, req.ToWalletID, req.Amount)
+	from, to, err := h.service.Transfer(r.Context(), req.FromWalletID, req.ToWalletID, req.Amount)
 	if err != nil {
-		handleServiceError(w, err)
+		h.handleServiceError(w, r, err)
 		return
 	}
-
-	writeJSON(w, http.StatusOK, map[string]walletResponse{
-		"from": toWalletResponse(from),
-		"to":   toWalletResponse(to),
+	writeJSON(w, http.StatusOK, transferResponse{
+		From: toWalletResponse(from),
+		To:   toWalletResponse(to),
 	})
 }
 
 func (h *WalletHandler) history(w http.ResponseWriter, r *http.Request) {
-	id := r.PathValue("id")
-	ops, err := h.service.History(id)
+	page, ok := parsePage(w, r)
+	if !ok {
+		return
+	}
+
+	ops, err := h.service.History(r.Context(), r.PathValue("id"), page)
 	if err != nil {
-		handleServiceError(w, err)
+		h.handleServiceError(w, r, err)
 		return
 	}
 
@@ -138,21 +133,56 @@ func (h *WalletHandler) history(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
-func handleServiceError(w http.ResponseWriter, err error) {
+func parsePage(w http.ResponseWriter, r *http.Request) (domain.Page, bool) {
+	var page domain.Page
+	for name, dst := range map[string]*int{"limit": &page.Limit, "offset": &page.Offset} {
+		raw := r.URL.Query().Get(name)
+		if raw == "" {
+			continue
+		}
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			writeError(w, http.StatusBadRequest, name+" must be a non-negative integer")
+			return page, false
+		}
+		*dst = v
+	}
+	return page, true
+}
+
+func (h *WalletHandler) handleServiceError(w http.ResponseWriter, r *http.Request, err error) {
 	switch {
 	case errors.Is(err, domain.ErrWalletNotFound):
 		writeError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, domain.ErrInsufficientFunds), errors.Is(err, domain.ErrInvalidAmount), errors.Is(err, domain.ErrSameWallet):
+	case errors.Is(err, domain.ErrInvalidOwner):
+		writeError(w, http.StatusBadRequest, err.Error())
+	case errors.Is(err, domain.ErrInsufficientFunds),
+		errors.Is(err, domain.ErrInvalidAmount),
+		errors.Is(err, domain.ErrSameWallet):
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 	default:
-		writeError(w, http.StatusInternalServerError, err.Error())
+
+		h.log.ErrorContext(r.Context(), "request failed",
+			"method", r.Method, "path", r.URL.Path, "error", err)
+		writeError(w, http.StatusInternalServerError, "internal server error")
 	}
 }
 
-func writeJSON(w http.ResponseWriter, status int, payload interface{}) {
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body")
+		return false
+	}
+	return true
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	json.NewEncoder(w).Encode(payload)
+	_ = json.NewEncoder(w).Encode(payload)
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {

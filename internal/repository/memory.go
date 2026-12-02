@@ -1,28 +1,22 @@
 package repository
 
 import (
+	"context"
+	"sort"
 	"sync"
 	"time"
 
 	"wallet-api/internal/domain"
-
 	"wallet-api/internal/idgen"
 )
 
-type WalletRepository interface {
-	Create(owner string) (*domain.Wallet, error)
-	GetByID(id string) (*domain.Wallet, error)
-	List() ([]*domain.Wallet, error)
-	ApplyOperation(walletID string, delta int64, opType domain.OperationType, relatedWallet string) (*domain.Wallet, *domain.Operation, error)
-	Transfer(fromID, toID string, amount int64) (*domain.Wallet, *domain.Wallet, error)
-	History(walletID string) ([]*domain.Operation, error)
-}
-
 type InMemoryWalletRepository struct {
-	mu         sync.Mutex
+	mu         sync.RWMutex
 	wallets    map[string]*domain.Wallet
 	operations map[string][]*domain.Operation
 }
+
+var _ WalletRepository = (*InMemoryWalletRepository)(nil)
 
 func NewInMemoryWalletRepository() *InMemoryWalletRepository {
 	return &InMemoryWalletRepository{
@@ -31,23 +25,23 @@ func NewInMemoryWalletRepository() *InMemoryWalletRepository {
 	}
 }
 
-func (r *InMemoryWalletRepository) Create(owner string) (*domain.Wallet, error) {
+func (r *InMemoryWalletRepository) Create(_ context.Context, owner string) (*domain.Wallet, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
 	w := &domain.Wallet{
 		ID:        idgen.New(),
 		Owner:     owner,
-		Balance:   0,
 		CreatedAt: time.Now().UTC(),
 	}
 	r.wallets[w.ID] = w
-	return w, nil
+	copyW := *w
+	return &copyW, nil
 }
 
-func (r *InMemoryWalletRepository) GetByID(id string) (*domain.Wallet, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+func (r *InMemoryWalletRepository) GetByID(_ context.Context, id string) (*domain.Wallet, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 
 	w, ok := r.wallets[id]
 	if !ok {
@@ -57,19 +51,25 @@ func (r *InMemoryWalletRepository) GetByID(id string) (*domain.Wallet, error) {
 	return &copyW, nil
 }
 
-func (r *InMemoryWalletRepository) List() ([]*domain.Wallet, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+func (r *InMemoryWalletRepository) List(_ context.Context) ([]*domain.Wallet, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 
 	result := make([]*domain.Wallet, 0, len(r.wallets))
 	for _, w := range r.wallets {
 		copyW := *w
 		result = append(result, &copyW)
 	}
+	sort.Slice(result, func(i, j int) bool {
+		if result[i].CreatedAt.Equal(result[j].CreatedAt) {
+			return result[i].ID < result[j].ID
+		}
+		return result[i].CreatedAt.Before(result[j].CreatedAt)
+	})
 	return result, nil
 }
 
-func (r *InMemoryWalletRepository) ApplyOperation(walletID string, delta int64, opType domain.OperationType, relatedWallet string) (*domain.Wallet, *domain.Operation, error) {
+func (r *InMemoryWalletRepository) ApplyOperation(_ context.Context, walletID string, delta int64, opType domain.OperationType) (*domain.Wallet, *domain.Operation, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -82,25 +82,23 @@ func (r *InMemoryWalletRepository) ApplyOperation(walletID string, delta int64, 
 	if newBalance < 0 {
 		return nil, nil, domain.ErrInsufficientFunds
 	}
-
 	w.Balance = newBalance
 
 	op := &domain.Operation{
-		ID:            idgen.New(),
-		WalletID:      walletID,
-		Type:          opType,
-		Amount:        delta,
-		BalanceAfter:  newBalance,
-		RelatedWallet: relatedWallet,
-		CreatedAt:     time.Now().UTC(),
+		ID:           idgen.New(),
+		WalletID:     walletID,
+		Type:         opType,
+		Amount:       delta,
+		BalanceAfter: newBalance,
+		CreatedAt:    time.Now().UTC(),
 	}
 	r.operations[walletID] = append(r.operations[walletID], op)
 
-	copyW := *w
-	return &copyW, op, nil
+	copyW, copyOp := *w, *op
+	return &copyW, &copyOp, nil
 }
 
-func (r *InMemoryWalletRepository) Transfer(fromID, toID string, amount int64) (*domain.Wallet, *domain.Wallet, error) {
+func (r *InMemoryWalletRepository) Transfer(_ context.Context, fromID, toID string, amount int64) (*domain.Wallet, *domain.Wallet, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -112,17 +110,15 @@ func (r *InMemoryWalletRepository) Transfer(fromID, toID string, amount int64) (
 	if !ok {
 		return nil, nil, domain.ErrWalletNotFound
 	}
-
 	if from.Balance < amount {
 		return nil, nil, domain.ErrInsufficientFunds
 	}
 
 	from.Balance -= amount
 	to.Balance += amount
-
 	now := time.Now().UTC()
 
-	outOp := &domain.Operation{
+	r.operations[from.ID] = append(r.operations[from.ID], &domain.Operation{
 		ID:            idgen.New(),
 		WalletID:      from.ID,
 		Type:          domain.OperationTransferOut,
@@ -130,8 +126,8 @@ func (r *InMemoryWalletRepository) Transfer(fromID, toID string, amount int64) (
 		BalanceAfter:  from.Balance,
 		RelatedWallet: to.ID,
 		CreatedAt:     now,
-	}
-	inOp := &domain.Operation{
+	})
+	r.operations[to.ID] = append(r.operations[to.ID], &domain.Operation{
 		ID:            idgen.New(),
 		WalletID:      to.ID,
 		Type:          domain.OperationTransferIn,
@@ -139,26 +135,31 @@ func (r *InMemoryWalletRepository) Transfer(fromID, toID string, amount int64) (
 		BalanceAfter:  to.Balance,
 		RelatedWallet: from.ID,
 		CreatedAt:     now,
-	}
+	})
 
-	r.operations[from.ID] = append(r.operations[from.ID], outOp)
-	r.operations[to.ID] = append(r.operations[to.ID], inOp)
-
-	copyFrom := *from
-	copyTo := *to
+	copyFrom, copyTo := *from, *to
 	return &copyFrom, &copyTo, nil
 }
 
-func (r *InMemoryWalletRepository) History(walletID string) ([]*domain.Operation, error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+func (r *InMemoryWalletRepository) History(_ context.Context, walletID string, page domain.Page) ([]*domain.Operation, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 
 	if _, ok := r.wallets[walletID]; !ok {
 		return nil, domain.ErrWalletNotFound
 	}
 
 	ops := r.operations[walletID]
-	result := make([]*domain.Operation, len(ops))
-	copy(result, ops)
+	start := min(page.Offset, len(ops))
+	end := len(ops)
+	if page.Limit > 0 {
+		end = min(start+page.Limit, len(ops))
+	}
+
+	result := make([]*domain.Operation, 0, end-start)
+	for _, op := range ops[start:end] {
+		copyOp := *op
+		result = append(result, &copyOp)
+	}
 	return result, nil
 }

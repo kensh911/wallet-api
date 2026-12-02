@@ -1,0 +1,228 @@
+openapi: 3.0.3
+info:
+  title: Wallet API
+  version: 1.0.0
+  description: |
+    REST API for e-wallets: create wallets, deposit, withdraw, transfer
+    between wallets and read the operation history.
+
+    All amounts are integers in minor currency units (e.g. cents).
+servers:
+  - url: http://localhost:8080
+paths:
+  /api/v1/wallets:
+    get:
+      summary: List wallets
+      operationId: listWallets
+      tags: [wallets]
+      responses:
+        "200":
+          description: All wallets, oldest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Wallet" }
+    post:
+      summary: Create a wallet
+      operationId: createWallet
+      tags: [wallets]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CreateWalletRequest" }
+      responses:
+        "201":
+          description: Created wallet with zero balance
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Wallet" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+  /api/v1/wallets/{id}:
+    get:
+      summary: Get a wallet
+      operationId: getWallet
+      tags: [wallets]
+      parameters: [{ $ref: "#/components/parameters/WalletID" }]
+      responses:
+        "200":
+          description: Wallet
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Wallet" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/wallets/{id}/deposit:
+    post:
+      summary: Deposit funds
+      operationId: deposit
+      tags: [operations]
+      parameters: [{ $ref: "#/components/parameters/WalletID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AmountRequest" }
+      responses:
+        "200":
+          description: Wallet after the deposit
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Wallet" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+  /api/v1/wallets/{id}/withdraw:
+    post:
+      summary: Withdraw funds
+      operationId: withdraw
+      tags: [operations]
+      parameters: [{ $ref: "#/components/parameters/WalletID" }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/AmountRequest" }
+      responses:
+        "200":
+          description: Wallet after the withdrawal
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Wallet" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+  /api/v1/wallets/{id}/history:
+    get:
+      summary: Operation history of a wallet
+      operationId: history
+      tags: [operations]
+      parameters:
+        - { $ref: "#/components/parameters/WalletID" }
+        - name: limit
+          in: query
+          description: Page size (default 50, max 500)
+          schema: { type: integer, minimum: 0 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0 }
+      responses:
+        "200":
+          description: Operations, oldest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { $ref: "#/components/schemas/Operation" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /api/v1/transfers:
+    post:
+      summary: Transfer funds between wallets
+      operationId: transfer
+      tags: [operations]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/TransferRequest" }
+      responses:
+        "200":
+          description: Both wallets after the transfer
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/TransferResponse" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+  /healthz:
+    get:
+      summary: Liveness probe
+      tags: [system]
+      responses:
+        "200": { description: Process is alive }
+  /readyz:
+    get:
+      summary: Readiness probe (checks the database)
+      tags: [system]
+      responses:
+        "200": { description: Ready to serve traffic }
+        "503": { description: Database unavailable }
+components:
+  parameters:
+    WalletID:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+  schemas:
+    CreateWalletRequest:
+      type: object
+      required: [owner]
+      additionalProperties: false
+      properties:
+        owner: { type: string, example: alice }
+    AmountRequest:
+      type: object
+      required: [amount]
+      additionalProperties: false
+      properties:
+        amount: { type: integer, format: int64, minimum: 1, example: 1000 }
+    TransferRequest:
+      type: object
+      required: [from_wallet_id, to_wallet_id, amount]
+      additionalProperties: false
+      properties:
+        from_wallet_id: { type: string, format: uuid }
+        to_wallet_id: { type: string, format: uuid }
+        amount: { type: integer, format: int64, minimum: 1, example: 500 }
+    Wallet:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        owner: { type: string }
+        balance: { type: integer, format: int64 }
+        created_at: { type: string, format: date-time }
+    Operation:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        wallet_id: { type: string, format: uuid }
+        type:
+          type: string
+          enum: [DEPOSIT, WITHDRAW, TRANSFER_OUT, TRANSFER_IN]
+        amount:
+          type: integer
+          format: int64
+          description: Signed amount, negative for debits
+        balance_after: { type: integer, format: int64 }
+        related_wallet:
+          type: string
+          format: uuid
+          description: Counterparty wallet, only for transfers
+        created_at: { type: string, format: date-time }
+    TransferResponse:
+      type: object
+      properties:
+        from: { $ref: "#/components/schemas/Wallet" }
+        to: { $ref: "#/components/schemas/Wallet" }
+    Error:
+      type: object
+      properties:
+        error: { type: string }
+  responses:
+    BadRequest:
+      description: Malformed request
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: Wallet not found
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unprocessable:
+      description: Business rule violated (non-positive amount, insufficient funds, same wallet)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }

@@ -1,6 +1,10 @@
 package handler
 
-import "wallet-api/internal/domain"
+import (
+	"time"
+
+	"wallet-api/internal/domain"
+)
 
 type createWalletRequest struct {
 	Owner string `json:"owner"`
@@ -33,6 +37,11 @@ type operationResponse struct {
 	CreatedAt     string `json:"created_at"`
 }
 
+type transferResponse struct {
+	From walletResponse `json:"from"`
+	To   walletResponse `json:"to"`
+}
+
 type errorResponse struct {
 	Error string `json:"error"`
 }
@@ -42,7 +51,7 @@ func toWalletResponse(w *domain.Wallet) walletResponse {
 		ID:        w.ID,
 		Owner:     w.Owner,
 		Balance:   w.Balance,
-		CreatedAt: w.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
+		CreatedAt: w.CreatedAt.Format(time.RFC3339Nano),
 	}
 }
 
@@ -54,6 +63,6 @@ func toOperationResponse(o *domain.Operation) operationResponse {
 		Amount:        o.Amount,
 		BalanceAfter:  o.BalanceAfter,
 		RelatedWallet: o.RelatedWallet,
-		CreatedAt:     o.CreatedAt.Format("2006-01-02T15:04:05Z07:00"),
+		CreatedAt:     o.CreatedAt.Format(time.RFC3339Nano),
 	}
 }

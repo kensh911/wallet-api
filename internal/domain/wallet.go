@@ -6,11 +6,11 @@ import (
 )
 
 var (
-	ErrWalletNotFound     = errors.New("wallet not found")
-	ErrInsufficientFunds  = errors.New("insufficient funds")
-	ErrInvalidAmount      = errors.New("amount must be positive")
-	ErrSameWallet         = errors.New("source and destination wallets must differ")
-	ErrWalletAlreadyExist = errors.New("wallet already exists")
+	ErrWalletNotFound    = errors.New("wallet not found")
+	ErrInsufficientFunds = errors.New("insufficient funds")
+	ErrInvalidAmount     = errors.New("amount must be positive")
+	ErrSameWallet        = errors.New("source and destination wallets must differ")
+	ErrInvalidOwner      = errors.New("owner is required")
 )
 
 type OperationType string
@@ -37,4 +37,9 @@ type Operation struct {
 	BalanceAfter  int64
 	RelatedWallet string
 	CreatedAt     time.Time
+}
+
+type Page struct {
+	Limit  int
+	Offset int
 }
